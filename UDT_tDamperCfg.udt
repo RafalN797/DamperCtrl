@@ -1,0 +1,18 @@
+﻿TYPE "UDT_tDamperCfg"
+VERSION : 0.1
+   STRUCT
+      bHasLimitSwitches : Bool;   // czy mamy LS_Open/LS_Close
+      bHasAnalogFeedback : Bool;   // czy mamy AI_PosRaw
+      bHasAnalogSetpoint : Bool;   // czy mamy AO_SetRaw
+      bInvertDO : Bool;   // jeśli wyjścia odwrócone (rzadko)
+      tTravelTimeout : Time;   // max czas ruchu do krańca
+      rDeadbandPct : Real;   // martwa strefa [%] dla pozycjonowania
+      rRampPctPerSec : Real;   // rampowanie zadania [%/s] dla analog
+      iRawMin : Int;   // skalowanie AI/AO
+      iRawMax : Int;
+      rSafePosOnFault : Real;   // pozycja bezpieczna [%] jeśli analog
+      bSafeCloseOnFault : Bool;   // jeśli 2-punkt: zamykać na fault?
+   END_STRUCT;
+
+END_TYPE
+

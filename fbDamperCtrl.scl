@@ -1,0 +1,377 @@
+﻿FUNCTION_BLOCK "fbDamperCtrl"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      bEn : Bool;   // Global enable for damper control
+      bEStop : Bool;   // Emergency stop (TRUE = immediate stop)
+      stCfg : "UDT_tDamperCfg";   // Damper configuration (limits, scaling, timeouts)
+      xDI : Byte;
+      iAI_input : Real;
+      iAI_PosRaw : Int;
+   END_VAR
+
+   VAR_OUTPUT 
+      stSts : "UDT_tDamperStatus";
+      bDO_Open : Bool;
+      bDO_Close : Bool;
+      bDO_Enable : Bool;
+      bDO_Reset : Bool;
+      iAO_SetRaw : Int;
+   END_VAR
+
+   VAR_IN_OUT 
+      stCmd : "UDT_tDamperCmd";   // Command structure (HMI + hardware mapped commands)
+   END_VAR
+
+   VAR 
+      byDI : Byte;   // Digital input byte (IB0)
+      iAI : Real;   // Analog input value (IW64)
+      tonMove {InstructionName := 'TON_TIME'; LibVersion := '1.0'; S7_SetPoint := 'False'} : TON_TIME;   // Travel timeout supervision timer
+      tonEnable {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+      tpReset {InstructionName := 'TP_TIME'; LibVersion := '1.0'} : TP_TIME := ((), T#300ms, (), (), (), ());
+      rRawSpan { S7_SetPoint := 'True'} : Real;   // Analog RAW span (RawMax - RawMin)
+      rTgtPct : Real;   // Target position [%]
+      rPosPct : Real;   // Actual position [%]
+      bReqOpen : Bool;   // Internal OPEN request
+      bReqClose : Bool;   // Internal CLOSE request
+      rDt_s : Real;   // Time step for ramp calculation [s]
+      bRstPrev : Bool;
+      bResetPulse : Bool;
+   END_VAR
+
+   VAR_TEMP 
+      rErrPct : Real;
+   END_VAR
+
+   VAR CONSTANT 
+      c_iModeOff : Int;   // OFF
+      c_iModeAuto : Int := 1;   // AUTO
+      c_iModeMan : Int := 2;   // MANUAL
+   END_VAR
+
+
+BEGIN
+	REGION HARDWARE INPUT
+	    // =========================================================
+	    // HARDWARE INPUT MAPPING (already mapped outside FB)
+	    // =========================================================
+	    #byDI := #xDI;
+	    #iAI := #iAI_input;
+	
+	// =========================================================
+	// Decode DI bits
+	// =========================================================
+	#stSts.bIsOpen := (#byDI AND BYTE#16#01) <> BYTE#0;   // bit0
+	#stSts.bIsClose := (#byDI AND BYTE#16#02) <> BYTE#0;   // bit1
+	#stSts.bFaultIn := (#byDI AND BYTE#16#04) <> BYTE#0;   // bit2
+	
+	#stSts.bLocal := (#byDI AND BYTE#16#08) <> BYTE#0;   // bit3
+	#stSts.bEnableFb := #bEn;
+	END_REGION ;
+	// =========================================================
+	// Default status flags
+	// =========================================================
+	#stSts.bOpening := FALSE;
+	#stSts.bClosing := FALSE;
+	#stSts.bInMotion := FALSE;
+	REGION Analog span
+	    // =========================================================
+	    // Analog span
+	    // =========================================================
+	    #rRawSpan := INT_TO_REAL(#stCfg.iRawMax - #stCfg.iRawMin);
+	    IF #rRawSpan <= 0.0 THEN
+	        #rRawSpan := 27648.0;
+	    END_IF;
+	END_REGION
+	// =========================================================
+	// AUTO setpoint from analog input
+	// =========================================================
+	#stCmd.rAutoSetPct :=
+	(((#iAI - #stCfg.iRawMin) * 100.0)) / #rRawSpan;
+	
+	IF #stCmd.rAutoSetPct < 0.0 THEN
+	    #stCmd.rAutoSetPct := 0.0;
+	END_IF;
+	IF #stCmd.rAutoSetPct > 100.0 THEN
+	    #stCmd.rAutoSetPct := 100.0;
+	END_IF;
+	REGION Position feedback
+	    // =========================================================
+	    // Position feedback
+	    // =========================================================
+	    IF #stCfg.bHasAnalogFeedback THEN
+	        #rPosPct :=
+	        (INT_TO_REAL(#iAI_PosRaw - #stCfg.iRawMin) * 100.0) / #rRawSpan;
+	        
+	        IF #rPosPct < 0.0 THEN
+	            #rPosPct := 0.0;
+	        END_IF;
+	        IF #rPosPct > 100.0 THEN
+	            #rPosPct := 100.0;
+	        END_IF;
+	        
+	        #stSts.rPosPct := #rPosPct;
+	    END_IF;
+	END_REGION
+	// =========================================================
+	// Fault detection
+	// =========================================================
+	IF #stSts.bFaultIn THEN
+	    #stSts.wFaultCode := 16#0100;
+	END_IF;
+	
+	IF #stSts.bIsOpen AND #stSts.bIsClose THEN
+	    #stSts.bFaultIn := TRUE;
+	    #stSts.wFaultCode := 16#0101;
+	END_IF;
+	
+	IF (#stCmd.iMode < #c_iModeOff) OR (#stCmd.iMode > #c_iModeMan) THEN
+	    #stSts.bFaultIn := TRUE;
+	    #stSts.wFaultCode := 16#0003;
+	END_IF;
+	
+	// =========================================================
+	// Default outputs (safe)
+	// =========================================================
+	#bDO_Open := FALSE;
+	#bDO_Close := FALSE;
+	#bDO_Enable := FALSE;
+	#bDO_Reset := FALSE;
+	#iAO_SetRaw := #stCfg.iRawMin;
+	REGION Reset pulse
+	    // =========================================================
+	    // Reset pulse (edge) - CLEAR latched fault + code
+	    // =========================================================
+	    IF #stCmd.bRst AND NOT #bRstPrev THEN
+	        // 1) reset PLC fault latch
+	        #stSts.bFaultIn := FALSE;
+	        #stSts.wFaultCode := 0;
+	        
+	        // 2) prepare device reset pulse
+	        #bResetPulse := TRUE;
+	        
+	        // 3) reset timers
+	        #tonMove(IN := FALSE,
+	                 PT := #stCfg.tTravelTimeout);
+	    END_IF;
+	    #bRstPrev := #stCmd.bRst;
+	    // Output reset 
+	    
+	    #tpReset(IN := #bResetPulse,
+	             PT := T#300MS);
+	    #bDO_Reset := #tpReset.Q;
+	    
+	    IF NOT #tpReset.Q THEN
+	        #bResetPulse := FALSE;
+	    END_IF;
+	END_REGION
+	// =========================================================
+	// Global inhibit
+	// =========================================================
+	IF (NOT #bEn) OR #bEStop OR (#stCmd.iMode = #c_iModeOff) OR #stSts.bLocal THEN
+	    #tonMove(IN := FALSE,
+	             PT := #stCfg.tTravelTimeout);
+	    #tonEnable(IN := FALSE,
+	              PT := T#2S);
+	    RETURN;
+	END_IF;
+	
+	// =========================================================
+	// Fault state
+	// =========================================================
+	IF #stSts.bFaultIn THEN
+	    #tonMove(IN := FALSE,
+	             PT := #stCfg.tTravelTimeout);
+	    #tonEnable(IN := FALSE,
+	              PT := T#2S);
+	    RETURN;
+	END_IF;
+	
+	// =========================================================
+	// Enable actuator + supervision
+	// =========================================================
+	#bDO_Enable := TRUE;
+	
+	#tonEnable(IN := #bDO_Enable AND NOT #bEn, PT := T#2S);
+	IF #tonEnable.Q THEN
+	    #stSts.bFaultIn := TRUE;
+	    #stSts.wFaultCode := 16#0200;
+	    #bDO_Enable := FALSE;
+	    RETURN;
+	END_IF;
+	
+	// =========================================================
+	// Target selection
+	// =========================================================
+	IF #stCmd.iMode = #c_iModeAuto THEN
+	    IF #stCmd.bAutoEn THEN
+	        #rTgtPct := #stCmd.rAutoSetPct;
+	    ELSE
+	        #rTgtPct := #stSts.rCmdPct;
+	    END_IF;
+	ELSIF #stCmd.iMode = #c_iModeMan THEN
+	    #rTgtPct := #stCmd.rManSetPct;
+	ELSE
+	    #rTgtPct := #stSts.rCmdPct;
+	END_IF;
+	
+	IF #rTgtPct < 0.0 THEN
+	    #rTgtPct := 0.0;
+	END_IF;
+	IF #rTgtPct > 100.0 THEN
+	    #rTgtPct := 100.0;
+	END_IF;
+	
+	    // =========================================================
+	    // ANALOG MODE
+	    // =========================================================
+	    IF #stCfg.bHasAnalogSetpoint THEN
+	        #rDt_s := 0.1;
+	        
+	        IF #stCfg.rRampPctPerSec <= 0.0 THEN
+	            #stSts.rCmdPct := #rTgtPct;
+	        ELSE
+	            IF #stSts.rCmdPct < #rTgtPct THEN
+	                #stSts.rCmdPct := #stSts.rCmdPct + #stCfg.rRampPctPerSec * #rDt_s;
+	                IF #stSts.rCmdPct > #rTgtPct THEN
+	                    #stSts.rCmdPct := #rTgtPct;
+	                END_IF;
+	            ELSIF #stSts.rCmdPct > #rTgtPct THEN
+	                #stSts.rCmdPct := #stSts.rCmdPct - #stCfg.rRampPctPerSec * #rDt_s;
+	                IF #stSts.rCmdPct < #rTgtPct THEN
+	                    #stSts.rCmdPct := #rTgtPct;
+	                END_IF;
+	            END_IF;
+	        END_IF;
+	        
+	        #iAO_SetRaw :=
+	        REAL_TO_INT((#stSts.rCmdPct * #rRawSpan / 100.0)
+	                    + INT_TO_REAL(#stCfg.iRawMin));
+	        
+	        IF #stCfg.bHasAnalogFeedback THEN
+	            IF ABS(#stSts.rCmdPct - #stSts.rPosPct) > #stCfg.rDeadbandPct THEN
+	                #stSts.bInMotion := TRUE;
+	            END_IF;
+	        ELSE
+	            #stSts.bInMotion := (NOT #stSts.bIsOpen) AND (NOT #stSts.bIsClose);
+	        END_IF;
+	        
+	        #tonMove(IN := FALSE,
+	                 PT := #stCfg.tTravelTimeout);
+	    
+	    // =========================================================
+	    // DIGITAL 2-POINT MODE (positioning using feedback if available)
+	    // =========================================================
+	ELSE
+	    // Default requests
+	    #bReqOpen := FALSE;
+	    #bReqClose := FALSE;
+	    
+	    // -------------------------
+	    // MANUAL: direct buttons
+	    // -------------------------
+	    IF #stCmd.iMode = #c_iModeMan THEN
+	        #bReqOpen := #stCmd.bManOpen AND NOT #stCmd.bManClose;
+	        #bReqClose := #stCmd.bManClose AND NOT #stCmd.bManOpen;
+	        
+	        // -------------------------
+	        // AUTO: position to target %
+	        // -------------------------
+	    ELSE
+	        // Prefer analog feedback positioning
+	        IF #stCfg.bHasAnalogFeedback THEN
+	            // error = target - actual
+	            #rErrPct := #rTgtPct - #stSts.rPosPct;
+	            
+	            // Stop inside deadband
+	            IF ABS(#rErrPct) <= #stCfg.rDeadbandPct THEN
+	                #bReqOpen := FALSE;
+	                #bReqClose := FALSE;
+	                
+	                // Need to open (increase position)
+	            ELSIF #rErrPct > 0.0 THEN
+	                #bReqOpen := TRUE;
+	                #bReqClose := FALSE;
+	                
+	                // Need to close (decrease position)
+	            ELSE
+	                #bReqOpen := FALSE;
+	                #bReqClose := TRUE;
+	            END_IF;
+	            
+	        ELSE
+	            // Fallback without analog feedback: simple threshold (50%)
+	            IF #rTgtPct >= 50.0 THEN
+	                #bReqOpen := TRUE;
+	            ELSE
+	                #bReqClose := TRUE;
+	            END_IF;
+	        END_IF;
+	    END_IF;
+	    
+	    // -------------------------
+	    // Interlocks with limit switches (if present)
+	    // -------------------------
+	    IF #stSts.bIsOpen THEN
+	        #bReqOpen := FALSE;
+	    END_IF;
+	    
+	    IF #stSts.bIsClose THEN
+	        #bReqClose := FALSE;
+	    END_IF;
+	    
+	    // If both requests appear (shouldn't), force stop
+	    IF #bReqOpen AND #bReqClose THEN
+	        #bReqOpen := FALSE;
+	        #bReqClose := FALSE;
+	    END_IF;
+	    
+	    // -------------------------
+	    // Status
+	    // -------------------------
+	    #stSts.bOpening := #bReqOpen;
+	    #stSts.bClosing := #bReqClose;
+	    #stSts.bInMotion := #bReqOpen OR #bReqClose;
+	    
+	    // -------------------------
+	    // Outputs with optional inversion
+	    // -------------------------
+	    #bDO_Open := (#bReqOpen XOR #stCfg.bInvertDO);
+	    #bDO_Close := (#bReqClose XOR #stCfg.bInvertDO);
+	    
+	    // Enable stays ON in normal operation
+	    #bDO_Enable := TRUE;
+	    
+	    // -------------------------
+	    // Travel timeout supervision
+	    // Start timer only if we are commanding motion.
+	    // Stop/reset timer when we stop.
+	    // -------------------------
+	    IF #stSts.bInMotion THEN
+	        #tonMove(IN := TRUE,
+	                 PT := #stCfg.tTravelTimeout);
+	        
+	        IF #tonMove.Q THEN
+	            #stSts.bFaultIn := TRUE;
+	            #stSts.wFaultCode := 16#0002;   // travel timeout
+	            
+	            #bDO_Open := FALSE;
+	            #bDO_Close := FALSE;
+	            #bDO_Enable := FALSE;
+	            
+	            #tonMove(IN := FALSE,
+	                     PT := #stCfg.tTravelTimeout);
+	        END_IF;
+	        
+	    ELSE
+	        #tonMove(IN := FALSE,
+	                 PT := #stCfg.tTravelTimeout);
+	    END_IF;
+	    
+	    // AO not used in 2-point mode (keep safe/min)
+	    #iAO_SetRaw := #stCfg.iRawMin;
+	    
+	END_IF;
+	
+END_FUNCTION_BLOCK
+

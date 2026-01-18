@@ -1,0 +1,14 @@
+﻿TYPE "UDT_tDamperCmd"
+VERSION : 0.1
+   STRUCT
+      iMode : Int;   // Off/Auto/Manual
+      bAutoEn { S7_SetPoint := 'True'} : Bool;   // dodatkowy enable w Auto
+      bManOpen : Bool;   // przycisk manual OTWÓRZ
+      bManClose : Bool;   // przycisk manual ZAMKNIJ
+      rManSetPct : Real;   // ręczne zadanie pozycji [%] gdy analog
+      rAutoSetPct : Real;   // automatyczne zadanie pozycji [%]
+      bRst : Bool;   // kasowanie błędów
+   END_STRUCT;
+
+END_TYPE
+

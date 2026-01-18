@@ -1,0 +1,20 @@
+﻿TYPE "UDT_tDamperStatus"
+VERSION : 0.1
+   STRUCT
+      rPosPct : Real;   // aktualna pozycja [%] (z AI lub estymacja)
+      rCmdPct : Real;   // zadana pozycja po rampie [%]
+      bIsOpen : Bool;
+      bIsClose : Bool;
+      bOpening : Bool;
+      bClosing : Bool;
+      bInMotion : Bool;
+      bFaultIn : Bool;
+      wFaultCode : Word;
+      bLocal : Bool;
+      bEnableFb : Bool;
+      bReset : Bool;
+      iAO_SetRaw : Int;
+   END_STRUCT;
+
+END_TYPE
+
